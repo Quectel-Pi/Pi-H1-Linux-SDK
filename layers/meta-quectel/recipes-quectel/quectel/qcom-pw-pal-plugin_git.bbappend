@@ -12,6 +12,7 @@ SRC_URI += " \
     file://0008-pw-pal-plugin-give-the-one-pal-handle-to-the-selected-default-sink.patch \
     file://0009-pw-pal-plugin-follow-the-configured-default-not-the-resolved-one.patch \
     file://0010-pw-pal-plugin-serialise-the-pal-handle-against-the-data-loop.patch \
+    file://0011-pw-pal-plugin-jack-visibility-and-volume-restore.patch \
     file://60-disable-alsa.conf \
     file://usr/share/pipewire/pipewire.conf.d/pw-pal-plugin.conf \
     file://usr/share/pipewire/pipewire.conf.d/HDMI-Audio-Path.md \

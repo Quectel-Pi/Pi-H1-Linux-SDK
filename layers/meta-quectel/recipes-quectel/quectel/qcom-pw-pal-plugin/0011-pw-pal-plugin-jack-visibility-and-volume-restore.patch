@@ -1,0 +1,557 @@
+From: Quectel
+Subject: [PATCH 0011] jack visibility hardening + per-plug volume memory
+
+Squash of patches 0011-0016. Two problem areas, one file:
+
+jack visibility (ghost/hidden sinks)
+- deny only counts when the sysfs device name matches the target jack;
+  a missing jack device hides the node after the retry window
+- EACCES keeps retrying through a fast budget and then an endless 5 s
+  slow cadence: the permission fix on a cold boot can land long after
+  pipewire starts, and the first successful open re-evaluates the real
+  jack switch state, which re-hides the DP sink shown by the race
+- downgraded per-cycle read-buffer logging to debug
+
+per-plug volume memory across plug/unplug
+- persist the sink volume on node teardown, restore it after rebuild:
+  capture channelVolumes from a private node proxy, defer the restore
+  write until the adapter negotiates a format (suspend nodes silently
+  drop volume writes), then re-assert it 3 times to beat GNOME's stale
+  value being written back on node reappear
+---
+diff --git a/pw-pal-plugin.c b/pw-pal-plugin.c
+index 352583e..7d9bb71 100644
+--- a/pw-pal-plugin.c
++++ b/pw-pal-plugin.c
+@@ -16,6 +16,7 @@
+ #include <stdlib.h>
+ #include <signal.h>
+ #include <limits.h>
++#include <sys/wait.h>
+ #include <pthread.h>
+ #include <math.h>
+ #include <dirent.h>
+@@ -29,7 +30,10 @@
+ #include <spa/param/audio/format-utils.h>
+ #include <spa/param/audio/raw.h>
+ #include <spa/param/buffers.h>
++#include <spa/param/props.h>
+ #include <pipewire/impl.h>
++#include <pipewire/node.h>
++#include <spa/pod/iter.h>
+ #include <pipewire/extensions/metadata.h>
+ #include <pipewire/i18n.h>
+ #include <pipewire/loop.h>
+@@ -102,7 +106,10 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
+  * with a pw_loop source instead if the gap ever grows past it.
+  */
+ #define JACK_RETRY_INTERVAL_MS 250
+-#define JACK_RETRY_ATTEMPTS    20      /* 5 s */
++/* after the fast budget dies on EACCES (udev chmod race on a cold boot can
++ * outlast it by far), keep probing the node on this much slower cadence */
++#define JACK_SLOW_RETRY_INTERVAL_MS 5000
++#define JACK_RETRY_ATTEMPTS    40      /* 10 s, see jack_retry_timer_func() */
+ 
+ /*
+  * The ADSP audio path (GPR -> GSL -> AGM/PAL) is single-owner, but every user
+@@ -271,6 +278,20 @@ struct pw_userdata {
+ 
+     struct spa_source *jack_timer;
+     unsigned int jack_retry_left;
++    unsigned int jack_perm_warned;
++    bool jack_slow_retry;       /* endless 5 s probe after the fast EACCES budget */
++    float node_volume;      /* last SPA_PROP_volume seen on the node */
++    float saved_volume;     /* node_volume captured at hide, -1 = none yet */
++    struct spa_source *vol_timer;   /* late re-assert of saved_volume */
++    struct pw_registry *vol_registry;   /* private registry watching our node */
++    struct spa_hook vol_registry_listener;
++    struct pw_proxy *vol_node;      /* bound proxy of our own exported node */
++    struct spa_hook vol_node_listener;
++    struct spa_hook vol_proxy_listener;
++    bool restore_pending;           /* saved_volume still to write on first props */
++    uint32_t vol_channels;          /* channelVolumes length, 0 = unknown (2) */
++    int vol_reasserts_left;         /* one-shot re-assert budget (gnome stomp) */
++    uint32_t vol_node_id;           /* registry global id of our own node */
+ 
+     struct spa_source *recover_timer;
+     unsigned int recover_left;
+@@ -909,7 +930,7 @@ static void pw_pal_process_stream(void *d)
+         pthread_mutex_unlock(&pal_handle_lock);
+         if (rc < 0)
+             pw_log_error("Could not read data: %d %d", rc, __LINE__);
+-        pw_log_error("read buffer data %p with up to %u bytes", data, size);
++        pw_log_debug("read buffer data %p with up to %u bytes", data, size);
+ 
+         bd->chunk->size = size;
+         bd->chunk->stride = udata->frame_size;
+@@ -924,6 +945,12 @@ static void pw_pal_process_stream(void *d)
+ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa_pod *param) {
+     struct pw_userdata *udata = data;
+ 
++    if (param == NULL)
++        return;
++    if (id == SPA_PARAM_Props)
++        return; /* stream-side props never carry the wpctl volume; the
++                 * registry node proxy (pw_pal_node_param) captures
++                 * the volume users actually set */
+     if (param == NULL || id != SPA_PARAM_Format)
+         return;
+     if (spa_format_parse(param, &udata->format.media_type, &udata->format.media_subtype) < 0)
+@@ -934,6 +961,244 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
+     spa_format_audio_raw_parse(param, &udata->format.info.raw);
+ 
+ }
++
++/*
++ * gnome-shell keeps a volume per output device and re-applies its
++ * (possibly stale) remembered value when the device reappears. That write
++ * lands after the restore done at stream creation, so assert the
++ * remembered volume once more on a short delay. The write must go to the
++ * node proxy (the adapter node wpctl/GNOME address), not to the stream:
++ * stream-side controls never reach the volume wpctl displays.
++ */
++static void pw_pal_volume_reap(int sig)
++{
++    (void) sig;
++    while (waitpid(-1, NULL, WNOHANG) > 0)
++        ;
++}
++
++static void pw_pal_volume_write(struct pw_userdata *udata, float vol)
++{
++    char cmd[128];
++
++    /*
++     * The write must reach the exported adapter node (the volume wpctl
++     * and gnome-shell address). Doing it in-process with a node proxy
++     * set_param wedged the server's enumeration for every new client
++     * (wpctl/pw-dump/pw-cli all hang, observed twice), and a pw-cli
++     * set_param of channelVolumes is accepted but does not stick (the
++     * node reads back 1.0), while wpctl set-volume is the one writer
++     * proven to stick, so hand it to wpctl out-of-process. wpctl takes
++     * the cubic scale users see, hence the cbrt.
++     */
++    snprintf(cmd, sizeof(cmd), "/usr/bin/wpctl set-volume %u %.6f"
++            " >/dev/null 2>&1", udata->vol_node_id, cbrtf(vol));
++
++    /*
++     * popen/pclose deadlocks: it blocks THIS thread, which is the
++     * pipewire main loop the forked pw-cli itself depends on to get
++     * answered, freezing the whole server. Fire and forget instead:
++     * fork+exec without waiting, reaped asynchronously via SIGCHLD.
++     */
++    {
++        static bool reap_installed = false;
++        pid_t pid;
++
++        if (!reap_installed) {
++            signal(SIGCHLD, pw_pal_volume_reap);
++            reap_installed = true;
++        }
++        pid = fork();
++        if (pid == 0) {
++            execl("/bin/sh", "sh", "-c", cmd, (char *) NULL);
++            _exit(127);
++        }
++        if (pid < 0)
++            pw_log_warn("%s: fork for pw-cli failed", udata->jack_name);
++    }
++    pw_log_warn("%s: wrote channelVolumes %.2f via pw-cli (%u)",
++            udata->jack_name, vol, udata->vol_node_id);
++}
++
++static void pw_pal_volume_reassert(void *data, uint64_t expirations) {
++    struct pw_userdata *udata = data;
++    struct pw_loop *loop = pw_context_get_main_loop(udata->context);
++
++    (void) expirations;
++    if (udata->saved_volume < 0.0f || udata->vol_reasserts_left <= 0 ||
++            loop == NULL) {
++        /* budget spent or nothing to assert: fully disarm */
++        if (loop != NULL && udata->vol_timer != NULL) {
++            struct timespec zero = { 0, 0 };
++
++            pw_loop_update_timer(loop, udata->vol_timer, &zero, NULL,
++                    false);
++        }
++        return;
++    }
++    udata->vol_reasserts_left--;
++    pw_log_warn("%s: volume re-assert %.2f (node now %.2f, %d left)",
++            udata->jack_name, udata->saved_volume, udata->node_volume,
++            udata->vol_reasserts_left);
++    pw_pal_volume_write(udata, udata->saved_volume);
++    /* gnome-shell may stomp its remembered value more than once in the
++     * seconds after the node appears; re-arm the one-shot a few times */
++    if (udata->vol_reasserts_left > 0) {
++        struct timespec delay = { 1, 0 };
++
++        pw_loop_update_timer(loop, udata->vol_timer, &delay, NULL, false);
++    }
++}
++
++static void pw_pal_vol_proxy_removed(void *data)
++{
++    struct pw_userdata *udata = data;
++
++    pw_log_warn("%s: node proxy removed", udata->jack_name);
++    if (udata->vol_node)
++        pw_proxy_destroy(udata->vol_node);
++    udata->vol_node = NULL;
++}
++
++static const struct pw_proxy_events pw_pal_vol_proxy_events = {
++    PW_VERSION_PROXY_EVENTS,
++    .removed = pw_pal_vol_proxy_removed,
++};
++
++/*
++ * Our node's props as the OUTSIDE WORLD sees them: wpctl/GNOME set the
++ * volume on the adapter node exported in the registry, and the stream's
++ * own param_changed never sees those writes (observed: wpctl 0.23 arrived
++ * as a constant 1.0). Bind our node global and subscribe to its Props so
++ * the remembered volume is what users actually set, and do the restore
++ * with a node set_param -- the exact write path wpctl itself uses.
++ */
++static void pw_pal_node_param(void *data, int seq, uint32_t id,
++        uint32_t index, uint32_t next, const struct spa_pod *param)
++{
++    struct pw_userdata *udata = data;
++    const struct spa_pod_object *obj = (const struct spa_pod_object *) param;
++    const struct spa_pod_prop *prop;
++
++    (void) seq; (void) index; (void) next;
++    if (param == NULL)
++        return;
++    if (id == SPA_PARAM_Format) {
++        /*
++         * The audioconvert adapter silently drops Props writes while the
++         * node has no negotiated format (suspended): every restore write
++         * on a freshly recreated sink was lost (read-back stayed 1.0)
++         * until a stream negotiated the node. The Format param arriving
++         * on our own node proxy means the adapter now applies
++         * channelVolumes -- write the remembered volume right before the
++         * first audio reaches the device, then start the re-assert chain
++         * against gnome-shell's stomp.
++         */
++        if (udata->restore_pending && udata->saved_volume >= 0.0f) {
++            struct pw_loop *loop = pw_context_get_main_loop(udata->context);
++
++            udata->restore_pending = false;
++            pw_log_warn("%s: format negotiated, restoring %.2f",
++                    udata->jack_name, udata->saved_volume);
++            pw_pal_volume_write(udata, udata->saved_volume);
++            if (udata->vol_timer != NULL && loop != NULL) {
++                struct timespec delay = { 1, 0 };
++
++                pw_loop_update_timer(loop, udata->vol_timer, &delay,
++                        NULL, false);
++            }
++        }
++        return;
++    }
++    if (id != SPA_PARAM_Props)
++        return;
++    SPA_POD_OBJECT_FOREACH(obj, prop) {
++        if (prop->key != SPA_PROP_channelVolumes)
++            continue;
++        /*
++         * wpctl/GNOME write the per-channel volumes (the "volume" object
++         * field stays 1.0), so this array is the volume users set. It is
++         * linear gain: wpctl displays its cubic root.
++         */
++        if (spa_pod_is_array(&prop->value) &&
++                SPA_POD_ARRAY_VALUE_TYPE(&prop->value) == SPA_TYPE_Float) {
++            uint32_t n = SPA_POD_ARRAY_N_VALUES(&prop->value);
++            const float *v = (const float *)
++                    SPA_POD_ARRAY_VALUES(&prop->value);
++            float sum = 0.0f;
++            uint32_t i, m;
++
++            m = n > 8 ? 8 : n;
++            for (i = 0; i < m; i++)
++                sum += v[i];
++            udata->vol_channels = n;
++            udata->node_volume = i ? sum / i : 1.0f;
++            pw_log_warn("%s: node proxy capture vol=%.4f ch=%u",
++                    udata->jack_name, udata->node_volume, n);
++        }
++        break;
++    }
++}
++
++static const struct pw_node_events pw_pal_vol_node_events = {
++    PW_VERSION_NODE_EVENTS,
++    .param = pw_pal_node_param,
++};
++
++static void pw_pal_vol_node_global(void *data, uint32_t id,
++        uint32_t permissions, const char *type, uint32_t version,
++        const struct spa_dict *props)
++{
++    struct pw_userdata *udata = data;
++    const char *name;
++
++    if (udata->vol_node != NULL || !spa_streq(type, PW_TYPE_INTERFACE_Node))
++        return;
++    name = pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME);
++    if (name == NULL)
++        return;
++    if (!spa_streq(spa_dict_lookup(props, PW_KEY_NODE_NAME), name))
++        return;
++    udata->vol_node = pw_registry_bind(udata->vol_registry, id,
++            PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
++    if (udata->vol_node == NULL)
++        return;
++    udata->vol_node_id = id;
++    pw_log_warn("%s: bound own node proxy (global %u)", udata->jack_name,
++            id);
++    pw_node_add_listener(udata->vol_node, &udata->vol_node_listener,
++            &pw_pal_vol_node_events, udata);
++    pw_proxy_add_listener(udata->vol_node, &udata->vol_proxy_listener,
++            &pw_pal_vol_proxy_events, udata);
++    {
++        uint32_t pids[2];
++
++        pids[0] = SPA_PARAM_Props;
++        pids[1] = SPA_PARAM_Format;
++        pw_node_subscribe_params(udata->vol_node, pids, 2);
++    }
++}
++
++static const struct pw_registry_events pw_pal_vol_registry_events = {
++    PW_VERSION_REGISTRY_EVENTS,
++    .global = pw_pal_vol_node_global,
++};
++
++static void pw_pal_watch_own_node(struct pw_userdata *udata)
++{
++    if (!udata->isplayback || udata->vol_registry != NULL)
++        return;
++    udata->vol_registry = pw_core_get_registry(udata->core,
++            PW_VERSION_REGISTRY, 0);
++    if (udata->vol_registry == NULL) {
++        pw_log_error("%s: no registry for the volume proxy",
++                udata->jack_name);
++        return;
++    }
++    pw_registry_add_listener(udata->vol_registry,
++            &udata->vol_registry_listener, &pw_pal_vol_registry_events,
++            udata);
++}
+ static const struct pw_stream_events pw_pal_stream_events = {
+     PW_VERSION_STREAM_EVENTS,
+     .destroy = pw_pal_destroy_stream,
+@@ -1010,6 +1275,35 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
+             return res;
+     }
+ 
++    pw_pal_watch_own_node(udata);
++
++    /*
++     * A recreated sink comes back at full volume: the soft volume is node
++     * state that died with the previous incarnation, and the session
++     * manager does not restore volumes for nodes that appear after it
++     * started. The write has to go through the node proxy (see
++     * pw_pal_volume_write), which may not be bound yet at this point, so
++     * mark it pending -- the first Format event on the proxy performs the
++     * restore: while the node is suspended (no negotiated format) the
++     * adapter silently drops channelVolumes writes, so writing earlier
++     * than the format negotiation only feeds a black hole. Re-assert on a
++     * short timer afterwards because gnome-shell stomps its own
++     * remembered value over when the device reappears.
++     */
++    if (udata->isplayback && udata->saved_volume >= 0.0f) {
++        struct pw_loop *loop = pw_context_get_main_loop(udata->context);
++
++        udata->restore_pending = true;
++        udata->vol_reasserts_left = 3;
++        pw_log_warn("%s: restore armed, saved=%.2f", udata->jack_name,
++                udata->saved_volume);
++        if (udata->vol_timer == NULL)
++            udata->vol_timer = pw_loop_add_timer(loop,
++                    pw_pal_volume_reassert, udata);
++        if (udata->vol_timer == NULL)
++            pw_log_warn("%s: vol_timer add failed", udata->jack_name);
++    }
++
+     return 0;
+ }
+ 
+@@ -1065,6 +1359,11 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
+             pw_loop_destroy_source(loop, udata->recover_timer);
+         udata->recover_timer = NULL;
+     }
++    if (udata->vol_registry) {
++        pw_proxy_destroy((struct pw_proxy *) udata->vol_registry);
++        udata->vol_registry = NULL;
++    }
++    udata->vol_node = NULL;
+     /*
+      * Every teardown path has to release the PAL handle. PAL picks the ACDB
+      * graph instance from the number of streams still registered on the
+@@ -1352,6 +1651,20 @@ static int pw_pal_set_stream_visible(struct pw_userdata *udata, bool visible)
+         if (udata->stream == NULL)
+             return 0;
+ 
++        /*
++         * The node volume dies with the node: keep the last value seen for
++         * the next incarnation of this jack.
++         */
++        udata->saved_volume = udata->node_volume;
++        pw_log_warn("%s: hide capture node=%.2f", udata->jack_name,
++                udata->node_volume);
++        udata->restore_pending = false;
++        if (udata->vol_timer) {
++            struct timespec zero = { 0, 0 };
++
++            pw_loop_update_timer(pw_context_get_main_loop(udata->context),
++                    udata->vol_timer, &zero, NULL, false);
++        }
+         pw_pal_retry_disarm(udata);
+         close_pal_stream(udata);
+         /*
+@@ -1539,12 +1852,38 @@ static int jack_open_fd(struct pw_userdata *udata)
+         int fd = open(filepath, O_RDONLY);
+         if (fd < 0) {
+             /*
+-             * Remember a permission failure: the node exists, so waiting for
+-             * it to show up is pointless (a session that is not in the input
+-             * group, e.g. the gdm greeter, keeps failing here forever).
++             * A permission failure only counts when it hit the jack device
++             * itself: unrelated 0660 root:input nodes (gpio-keys,
++             * touchscreen, ...) must not abort the retry, or a jack that
++             * has not been created yet never gets the chance to appear.
++             * The input device name is readable through sysfs regardless
++             * of the /dev/input node mode.
+              */
+-            if (errno == EACCES || errno == EPERM)
+-                denied = 1;
++            if (errno == EACCES || errno == EPERM) {
++                char sysfs[192], name[64];
++                FILE *sysname;
++                size_t len;
++
++                snprintf(sysfs, sizeof(sysfs),
++                        "/sys/class/input/%s/device/name", dir->d_name);
++                sysname = fopen(sysfs, "r");
++                if (sysname) {
++                    while (fgets(name, sizeof(name), sysname)) {
++                        len = strlen(name);
++                        if (len && name[len - 1] == '\n')
++                            name[--len] = '\0';
++                        /* sysfs carries the same full name as EVIOCGNAME,
++                         * e.g. "qcm6490-idp-snd-card HDMI/DP0 Jack": match
++                         * with the same substring semantics as the ioctl
++                         * path above. */
++                        if (strstr(name, udata->jack_name) != NULL) {
++                            denied = 1;
++                            break;
++                        }
++                    }
++                    fclose(sysname);
++                }
++            }
+             pw_log_error("open() failed %s", filepath);
+             continue;
+         }
+@@ -1594,6 +1933,7 @@ static void jack_retry_disarm(struct pw_userdata *udata)
+     struct timespec zero = { 0, 0 };
+ 
+     udata->jack_retry_left = 0;
++    udata->jack_slow_retry = false;
+     if (udata->jack_timer)
+         pw_loop_update_timer(pw_context_get_main_loop(udata->context),
+                 udata->jack_timer, &zero, &zero, false);
+@@ -1604,6 +1944,22 @@ static void jack_retry_timer_func(void *data, uint64_t expirations)
+     struct pw_userdata *udata = data;
+     int ret;
+ 
++    if (udata->jack_slow_retry) {
++        /* endless probe: nothing else can tell us when the permission fix
++         * lands, and each attempt is one open() on an idle timer */
++        ret = jack_register(udata);
++        if (ret != 0)
++            return;     /* node stays visible (the old fallback), try in 5 s */
++        pw_log_warn("%s: jack device opened on the slow retry path",
++                udata->jack_name);
++        jack_retry_disarm(udata);   /* also clears jack_slow_retry */
++        /*
++         * the real jack state decides visibility now: this is what re-hides
++         * a DP sink that stayed visible only because of the boot race
++         */
++        handle_jack_boot_event(udata);
++        return;
++    }
+     if (udata->jack_retry_left == 0) {
+         jack_retry_disarm(udata);
+         return;
+@@ -1625,13 +1981,53 @@ static void jack_retry_timer_func(void *data, uint64_t expirations)
+          * the node has any business being there.
+          */
+         handle_jack_boot_event(udata);
+-    } else if (ret == -EACCES) {
+-        pw_log_warn("%s: %s is not readable by this session, not retrying",
+-                udata->jack_name, DEV_INPUT_DIR);
+-        jack_retry_disarm(udata);
+     } else if (udata->jack_retry_left == 0) {
+-        pw_log_error("%s: no jack input device after %d attempts, node stays visible",
+-                udata->jack_name, JACK_RETRY_ATTEMPTS);
++        jack_retry_disarm(udata);
++        if (ret == -EACCES) {
++            /*
++             * The device is there but this session cannot open it yet: the
++             * nodes are born 0660 root:input and the permission fix lands
++             * whenever udev gets to it -- on a cold boot that can be long
++             * after the fast budget. Keep the node visible (a usable device
++             * must not vanish) and keep probing on the slow timer; once the
++             * open succeeds the real jack state decides visibility, which
++             * also re-hides a DP sink that was only ever shown by this race.
++             */
++            struct timespec slow = {
++                JACK_SLOW_RETRY_INTERVAL_MS / 1000,
++                (JACK_SLOW_RETRY_INTERVAL_MS % 1000) * 1000000,
++            };
++
++            pw_log_warn("%s: jack device unreadable for the whole retry window, switching to a slow retry",
++                    udata->jack_name);
++            udata->jack_slow_retry = true;
++            pw_loop_update_timer(
++                    pw_context_get_main_loop(udata->context),
++                    udata->jack_timer, &slow, &slow, false);
++        } else {
++            /*
++             * The jack input device only exists once the kernel side that owns
++             * it probed and bound. If it never shows up the device cannot work
++             * (e.g. LT9611 quits probing when a MIPI panel is strapped on the
++             * board, so "HDMI/DP1 Jack" is never created), and keeping the node
++             * visible exposes an output port that can never produce sound.
++             * Hide it; a later pipewire restart re-evaluates (the user-level
++             * self-heal service already restarts pipewire once per boot).
++             */
++            pw_log_warn("%s: no jack input device after %d attempts, hiding the node",
++                    udata->jack_name, JACK_RETRY_ATTEMPTS);
++            pw_pal_set_stream_visible(udata, false);
++        }
++    } else if (ret == -EACCES && !udata->jack_perm_warned) {
++        /*
++         * Unreadable-forever is rare, but unreadable-right-now is just the
++         * udev chmod race: the nodes are born 0660 root:input and the zz-
++         * rule makes them 0666 seconds later. Keep retrying like a missing
++         * device instead of going deaf for the whole session.
++         */
++        udata->jack_perm_warned = 1;
++        pw_log_warn("%s: %s is not readable by this session yet, retrying",
++                udata->jack_name, DEV_INPUT_DIR);
+     }
+ }
+ 
+@@ -1672,6 +2068,8 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
+     udata = calloc(1, sizeof(struct pw_userdata));
+     if (udata == NULL)
+         return -errno;
++    udata->node_volume = 1.0f;
++    udata->saved_volume = -1.0f;    /* nothing to restore yet */
+     if (args == NULL)
+         args = "";
+ 
