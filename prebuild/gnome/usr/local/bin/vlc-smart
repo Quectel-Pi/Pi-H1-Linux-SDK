@@ -1,0 +1,148 @@
+#!/usr/bin/python3
+# 按 H.264 SPS 的 frame_mbs_only_flag 选择 VLC 解码路径:
+# 隔行(1080i)流走软解, 其余默认硬解。desktop 只负责调起本脚本。
+import os
+import sys
+
+VLC = '/usr/bin/vlc'
+MAX_READ = 4 << 20
+
+class BR:
+    def __init__(self, b):
+        self.b = b
+        self.i = 0
+
+    def u1(self):
+        v = (self.b[self.i >> 3] >> (7 - (self.i & 7))) & 1
+        self.i += 1
+        return v
+
+    def u(self, n):
+        v = 0
+        for _ in range(n):
+            v = (v << 1) | self.u1()
+        return v
+
+    def ue(self):
+        z = 0
+        while self.u1() == 0:
+            z += 1
+            if z > 31:
+                raise ValueError
+        return (1 << z) - 1 + self.u(z)
+
+    def se(self):
+        k = self.ue()
+        return (k + 1) // 2 if k & 1 else -(k // 2)
+
+def unescape(b):
+    out = bytearray()
+    i = 0
+    while i < len(b):
+        if i + 2 < len(b) and b[i] == 0 and b[i + 1] == 0 and b[i + 2] == 3:
+            out += b'\x00\x00'
+            i += 3
+        else:
+            out.append(b[i])
+            i += 1
+    return bytes(out)
+
+def frame_mbs_only(rbsp):
+    r = BR(rbsp)
+    prof = r.u(8)
+    r.u(8)
+    r.u(8)
+    r.ue()
+    if prof in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+        chroma = r.ue()
+        if chroma == 3:
+            r.u1()
+        r.ue()
+        r.ue()
+        r.u1()
+        if r.u1():
+            n = 8 if chroma != 3 else 12
+            for _ in range(n):
+                if r.u1():
+                    last = 8
+                    nxt = 8
+                    for _ in range(16 if chroma != 3 else 64):
+                        if nxt:
+                            nxt = (last + r.se() + 256) % 256
+                        last = nxt or last
+    r.ue()
+    poc = r.ue()
+    if poc == 0:
+        r.ue()
+    elif poc == 1:
+        r.u1()
+        r.se()
+        r.se()
+        for _ in range(r.ue()):
+            r.se()
+    r.ue()
+    r.u1()
+    r.ue()
+    r.ue()
+    return r.u1()
+
+def sps_interlaced(data):
+    """返回 True=隔行 / False=逐行 / None=未识别"""
+    pos = 0
+    while True:
+        i = data.find(b'\x00\x00\x00\x01', pos)
+        if i < 0 or i + 6 >= len(data):
+            break
+        nt = data[i + 4] & 0x1F
+        j = data.find(b'\x00\x00\x00\x01', i + 4)
+        if j < 0:
+            j = len(data)
+        if j > 0 and data[j - 1] == 0:
+            j -= 1
+        if nt == 7:
+            try:
+                return frame_mbs_only(unescape(data[i + 5:j])) == 0
+            except Exception:
+                pass
+        pos = i + 4
+    # mp4/mkv 的 avcC: SPS 为 2 字节长度前缀, 无起始码
+    k = data.find(b'avcC')
+    if k > 0:
+        try:
+            p = k + 4 + 5
+            n = data[p] & 0x1F
+            p += 1
+            for _ in range(n):
+                ln = (data[p] << 8) | data[p + 1]
+                p += 2
+                if data[p] & 0x1F == 7:
+                    return frame_mbs_only(unescape(data[p + 1:p + ln])) == 0
+                p += ln
+        except Exception:
+            pass
+    return None
+
+def probe(path):
+    try:
+        with open(path, 'rb') as f:
+            data = f.read(MAX_READ)
+        return sps_interlaced(data)
+    except Exception:
+        return None
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ['--probe']:
+        r = probe(args[1]) if len(args) > 1 else None
+        print('sw' if r else 'hw')
+        return
+
+    target = None
+    for a in args:
+        if not a.startswith('-') and os.path.isfile(a):
+            target = a
+            break
+    extra = ['--avcodec-hw=none'] if (target and probe(target)) else []
+    os.execv(VLC, ['vlc'] + extra + args)
+
+main()
