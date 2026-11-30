@@ -31,15 +31,22 @@ RUN+="/bin/sh -c 'echo auto > /sys/bus/platform/devices/a8f8800.usb/power/contro
                   echo 1000 > /sys/bus/platform/devices/a8f8800.usb/power/autosuspend_delay_ms'"
 
 # Power control and wakeup for all xHCI controllers (xhci-hcd.0.auto to xhci-hcd.125.auto)
-ACTION=="bind", SUBSYSTEM=="platform", KERNEL=="xhci-hcd.*.auto", \
+# 必须含 add: 启动时 xhci 的 bind uevent 收不到, 只匹配 bind 会让 wakeup 一直 disabled,
+# 休眠时 xhci 清掉根端口唤醒位, 键鼠就无法唤醒 (只有 PON 电源键能醒)
+ACTION=="add|bind", SUBSYSTEM=="platform", KERNEL=="xhci-hcd.*.auto", \
   RUN+="/bin/sh -c 'echo auto > /sys/bus/platform/devices/%k/power/control'"
 
-ACTION=="bind", SUBSYSTEM=="platform", KERNEL=="xhci-hcd.*.auto", \
+ACTION=="add|bind", SUBSYSTEM=="platform", KERNEL=="xhci-hcd.*.auto", \
   RUN+="/bin/sh -c 'echo enabled > /sys/bus/platform/devices/%k/power/wakeup'"
 
+# 根 hub(usbN) 本身漏在下面的 DEVPATH 规则之外: 不 enable 它, 休眠时 xhci_bus_suspend 会因
+# root_hub->do_remote_wakeup 为假而清掉根端口唤醒位, 键鼠就偶现唤不醒。
+ACTION=="add|bind", SUBSYSTEM=="usb", KERNEL=="usb[0-9]*", \
+  RUN+="/bin/sh -c 'echo enabled > /sys/bus/usb/devices/%k/power/wakeup'"
+
 # USB root hub and child device power management (usb0 to usb125)
-ACTION=="bind", SUBSYSTEM=="usb", ENV{DEVPATH}=="*/usb[0-9]*/*", \
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVPATH}=="*/usb[0-9]*/*", \
   RUN+="/bin/sh -c 'echo auto > /sys/bus/usb/devices/%k/power/control'"
 
-ACTION=="bind", SUBSYSTEM=="usb", ENV{DEVPATH}=="*/usb[0-9]*/*", \
+ACTION=="add|bind", SUBSYSTEM=="usb", ENV{DEVPATH}=="*/usb[0-9]*/*", \
   RUN+="/bin/sh -c 'echo enabled > /sys/bus/usb/devices/%k/power/wakeup'"

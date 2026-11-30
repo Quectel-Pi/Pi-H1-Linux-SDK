@@ -294,7 +294,9 @@ static void qcom_ep_reset_assert(struct qcom_pcie *pcie)
 	 * (needed on a cold boot). Without the property the historical
 	 * behaviour of leaving the key asserted is kept.
 	 */
-	if (pcie->pwkey) {
+	/* Skip pwkey during system suspend/resume: the module stays powered and
+	 * the pulse plus settle time costs ~4s on every wake. */
+	if (pcie->pwkey && !pcie->suspended) {
 		msleep(100);
 		gpiod_set_value_cansleep(pcie->pwkey, 1);
 		if (pcie->pwkey_pulse_ms) {
@@ -340,7 +342,9 @@ static int qcom_pcie_start_link(struct dw_pcie *pci)
 	 * then fails with "Phy link never came up". Boards that need a longer
 	 * window set "wait-for-link-ms".
 	 */
-	if (pcie->wait_for_link_ms) {
+	/* The long window is for a cold-booting module only; on resume the link
+	 * should come up in the normal window, so don't block here. */
+	if (pcie->wait_for_link_ms && !pcie->suspended) {
 		unsigned long timeout = jiffies +
 					msecs_to_jiffies(pcie->wait_for_link_ms);
 
@@ -1995,9 +1999,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		return ret;
 
 suspend:
-	qcom_pcie_host_deinit(&pcie->pci->pp);
-
+	/* Set this first so reset_assert() below skips the modem pwkey. */
 	pcie->suspended = true;
+
+	qcom_pcie_host_deinit(&pcie->pci->pp);
 
 	return 0;
 }

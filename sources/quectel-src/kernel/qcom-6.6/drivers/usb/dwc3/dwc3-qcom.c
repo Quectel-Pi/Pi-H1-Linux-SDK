@@ -9,6 +9,8 @@
 #include <linux/of.h>
 #include <linux/clk.h>
 #include <linux/irq.h>
+#include <linux/jiffies.h>
+#include <linux/workqueue.h>
 #include <linux/of_clk.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -20,10 +22,12 @@
 #include <linux/usb/of.h>
 #include <linux/reset.h>
 #include <linux/iopoll.h>
+#include <linux/suspend.h>
 #include "../misc/qcom_eud.h"
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
 #include "core.h"
+#include "io.h"
 
 /* USB QSCRATCH Hardware registers */
 #define QSCRATCH_HS_PHY_CTRL			0x10
@@ -93,12 +97,19 @@ struct dwc3_qcom {
 	enum usb_dr_mode	mode;
 	bool			is_suspended;
 	bool			pm_suspended;
+	/* 系统休眠中禁止重插链切角色, 否则 ADB 口 root hub busy 致休眠 -EBUSY */
+	bool			suspend_in_progress;
+	bool			rearm_force_device;
 	struct icc_path		*icc_path_ddr;
 	struct icc_path		*icc_path_apps;
 
 	enum usb_role		current_role;
 	struct notifier_block	xhci_nb;
 	bool			xhci_nb_registered;
+	struct delayed_work	role_rearm_work;
+	int			role_rearm_stage;
+	int			role_rearm_attempts;
+	struct notifier_block	pm_nb;
 };
 
 static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
@@ -421,17 +432,8 @@ static void dwc3_qcom_disable_wakeup_irq(int irq)
 static void dwc3_qcom_disable_interrupts(struct dwc3_qcom *qcom)
 {
 	dwc3_qcom_disable_wakeup_irq(qcom->hs_phy_irq);
-
-	if (qcom->usb2_speed == USB_SPEED_LOW) {
-		dwc3_qcom_disable_wakeup_irq(qcom->dm_hs_phy_irq);
-	} else if ((qcom->usb2_speed == USB_SPEED_HIGH) ||
-			(qcom->usb2_speed == USB_SPEED_FULL)) {
-		dwc3_qcom_disable_wakeup_irq(qcom->dp_hs_phy_irq);
-	} else {
-		dwc3_qcom_disable_wakeup_irq(qcom->dp_hs_phy_irq);
-		dwc3_qcom_disable_wakeup_irq(qcom->dm_hs_phy_irq);
-	}
-
+	dwc3_qcom_disable_wakeup_irq(qcom->dp_hs_phy_irq);
+	dwc3_qcom_disable_wakeup_irq(qcom->dm_hs_phy_irq);
 	dwc3_qcom_disable_wakeup_irq(qcom->ss_phy_irq);
 }
 
@@ -440,27 +442,12 @@ static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
 	dwc3_qcom_enable_wakeup_irq(qcom->hs_phy_irq, 0);
 
 	/*
-	 * Configure DP/DM line interrupts based on the USB2 device attached to
-	 * the root hub port. When HS/FS device is connected, configure the DP line
-	 * as falling edge to detect both disconnect and remote wakeup scenarios. When
-	 * LS device is connected, configure DM line as falling edge to detect both
-	 * disconnect and remote wakeup. When no device is connected, configure both
-	 * DP and DM lines as rising edge to detect HS/HS/LS device connect scenario.
+	 * 根端口下常挂 HS hub, 真正唤醒源是 hub 后的 FS/LS 设备, 与 usb2_speed
+	 * 不一致; 故 DP/DM 都 arm。必须用边沿: PDC 12 在 DTS 里是
+	 * LEVEL_HIGH, 空闲 J 态 DP 恒高会导致中断风暴、休眠直接失败。
 	 */
-
-	if (qcom->usb2_speed == USB_SPEED_LOW) {
-		dwc3_qcom_enable_wakeup_irq(qcom->dm_hs_phy_irq,
-						IRQ_TYPE_EDGE_FALLING);
-	} else if ((qcom->usb2_speed == USB_SPEED_HIGH) ||
-			(qcom->usb2_speed == USB_SPEED_FULL)) {
-		dwc3_qcom_enable_wakeup_irq(qcom->dp_hs_phy_irq,
-						IRQ_TYPE_EDGE_FALLING);
-	} else {
-		dwc3_qcom_enable_wakeup_irq(qcom->dp_hs_phy_irq,
-						IRQ_TYPE_EDGE_RISING);
-		dwc3_qcom_enable_wakeup_irq(qcom->dm_hs_phy_irq,
-						IRQ_TYPE_EDGE_RISING);
-	}
+	dwc3_qcom_enable_wakeup_irq(qcom->dp_hs_phy_irq, IRQ_TYPE_EDGE_BOTH);
+	dwc3_qcom_enable_wakeup_irq(qcom->dm_hs_phy_irq, IRQ_TYPE_EDGE_BOTH);
 
 	dwc3_qcom_enable_wakeup_irq(qcom->ss_phy_irq, 0);
 }
@@ -511,6 +498,111 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	pm_relax(qcom->dev);
 
 	return 0;
+}
+
+/* 唤醒后 device 链路常停在 Polling, 主机不再枚举 -> adb 口消失; 模拟一次拔插
+ * (role host->device)制造真实 detach+attach 让主机重新枚举, 每轮最多重插 2 次。 */
+static void dwc3_qcom_role_rearm_work(struct work_struct *work)
+{
+	struct dwc3_qcom *qcom = container_of(to_delayed_work(work),
+					      struct dwc3_qcom, role_rearm_work);
+	struct usb_role_switch *sw;
+	int link, ret;
+
+	/* 系统休眠中只重新排队, 绝不碰 role switch / DSTS */
+	if (qcom->suspend_in_progress) {
+		schedule_delayed_work(&qcom->role_rearm_work,
+				      msecs_to_jiffies(3000));
+		return;
+	}
+
+	sw = usb_role_switch_get(qcom->dwc.dev);
+	if (IS_ERR_OR_NULL(sw)) {
+		dev_warn(qcom->dev, "rearm: role switch not found\n");
+		return;
+	}
+
+	/* 已切到 host, 现在切回 device 交给主机重新枚举 */
+	if (qcom->role_rearm_stage == 1) {
+		usb_role_switch_set_role(sw, USB_ROLE_DEVICE);
+		qcom->role_rearm_stage = 2;
+		dev_info(qcom->dev, "rearm: host->device (#%d)\n",
+			 qcom->role_rearm_attempts);
+		schedule_delayed_work(&qcom->role_rearm_work,
+				      msecs_to_jiffies(12000));
+		goto out;
+	}
+
+	/* wrapper 多处于运行期挂起, 先唤醒再读 DSTS, 否则会卡总线 */
+	ret = pm_runtime_get_sync(qcom->dev);
+	if (ret < 0) {
+		dev_warn(qcom->dev, "rearm: resume wrapper failed %d\n", ret);
+		goto out;
+	}
+	link = DWC3_DSTS_USBLNKST(dwc3_readl(qcom->dwc.regs, DWC3_DSTS));
+	pm_runtime_put_autosuspend(qcom->dev);
+
+	if (link == DWC3_LINK_STATE_U0) {
+		dev_dbg(qcom->dev, "rearm: link=U0 ok (stage %d)\n",
+			qcom->role_rearm_stage);
+		goto done;
+	}
+	if (qcom->current_role != USB_ROLE_DEVICE ||
+	    qcom->role_rearm_attempts >= 2) {
+		dev_warn(qcom->dev, "rearm: give up, link=%d role=%d\n",
+			 link, qcom->current_role);
+		goto done;
+	}
+
+	qcom->role_rearm_attempts++;
+	dev_dbg(qcom->dev, "rearm: link=%d -> replug #%d\n", link,
+		qcom->role_rearm_attempts);
+	usb_role_switch_set_role(sw, USB_ROLE_HOST);
+	qcom->role_rearm_stage = 1;
+	schedule_delayed_work(&qcom->role_rearm_work, msecs_to_jiffies(3000));
+	goto out;
+
+done:
+	qcom->role_rearm_stage = 0;
+	qcom->role_rearm_attempts = 0;
+out:
+	usb_role_switch_put(sw);
+}
+
+/* 休眠期间掐掉 ADB 重插链: 中途切角色会让 ADB 口 root hub busy, 休眠 -EBUSY 中止。 */
+static int dwc3_qcom_pm_notify(struct notifier_block *nb,
+			       unsigned long action, void *data)
+{
+	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		qcom->suspend_in_progress = true;
+		cancel_delayed_work_sync(&qcom->role_rearm_work);
+		/* 卡在 host 那步就记下来, 唤醒后再切回 device */
+		qcom->rearm_force_device = (qcom->role_rearm_stage == 1);
+		break;
+	case PM_POST_SUSPEND:
+		/* 系统已醒, 到这里才允许补切角色 */
+		qcom->suspend_in_progress = false;
+		if (qcom->rearm_force_device) {
+			struct usb_role_switch *sw =
+				usb_role_switch_get(qcom->dwc.dev);
+
+			if (!IS_ERR_OR_NULL(sw)) {
+				usb_role_switch_set_role(sw, USB_ROLE_DEVICE);
+				usb_role_switch_put(sw);
+			}
+			qcom->rearm_force_device = false;
+		}
+		qcom->role_rearm_stage = 0;
+		qcom->role_rearm_attempts = 0;
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_OK;
 }
 
 static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
@@ -1130,6 +1222,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	qcom->dev = &pdev->dev;
 	qcom->dwc.dev = qcom->dev;
+	INIT_DELAYED_WORK(&qcom->role_rearm_work, dwc3_qcom_role_rearm_work);
 
 	if (has_acpi_companion(dev)) {
 		qcom->acpi_pdata = acpi_device_get_match_data(dev);
@@ -1264,11 +1357,25 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	qcom->is_suspended = false;
 
+	qcom->pm_nb.notifier_call = dwc3_qcom_pm_notify;
+	register_pm_notifier(&qcom->pm_nb);
+
 	if (legacy_binding) {
 		device_init_wakeup(&qcom->dwc_dev->dev, wakeup_source);
 		pm_runtime_set_active(dev);
 		pm_runtime_enable(dev);
 		pm_runtime_forbid(dev);
+	}
+
+	/*
+	 * 开机时主机可能不复位/不重新枚举 ADB 口(链路停在 Polling), 与唤醒同因;
+	 * 20s 后自检链路, 非 U0 才模拟拔插重建枚举(见 role_rearm_work)。
+	 */
+	if (!legacy_binding && qcom->current_role == USB_ROLE_DEVICE) {
+		qcom->role_rearm_stage = 0;
+		qcom->role_rearm_attempts = 0;
+		schedule_delayed_work(&qcom->role_rearm_work,
+				      msecs_to_jiffies(20000));
 	}
 
 	return 0;
@@ -1300,6 +1407,9 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 
 	legacy_binding = dwc3_qcom_has_separate_dwc3_of_node(dev);
 	qcom = get_dwc3_qcom(dev);
+
+	unregister_pm_notifier(&qcom->pm_nb);
+	cancel_delayed_work_sync(&qcom->role_rearm_work);
 
 	if (!legacy_binding)
 		dwc3_remove(&qcom->dwc);
@@ -1367,19 +1477,31 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 	legacy_binding = dwc3_qcom_has_separate_dwc3_of_node(dev);
 	qcom = get_dwc3_qcom(dev);
 
+	/* 先置位: arm 唤醒中断会立刻冒一次 irq, 处理线程若在此前跑就会误判为
+	 * 运行期唤醒并在休眠中途 resume xhci, 偶发破坏鼠标唤醒路径(竞态)。
+	 */
+	qcom->pm_suspended = true;
+
 	if (!legacy_binding) {
 		ret = dwc3_suspend(&qcom->dwc);
 		if (ret)
-			return ret;
+			goto restore;
 	}
 
 	ret = dwc3_qcom_suspend(qcom, wakeup);
 	if (ret)
-		return ret;
+		goto restore;
 
-	qcom->pm_suspended = true;
+	/* 只有系统休眠才取消唤醒复位: 运行期 autosuspend 紧随 resume 发生 */
+	cancel_delayed_work_sync(&qcom->role_rearm_work);
+	qcom->role_rearm_stage = 0;
+	qcom->role_rearm_attempts = 0;
 
 	return 0;
+
+restore:
+	qcom->pm_suspended = false;
+	return ret;
 }
 
 static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
@@ -1394,7 +1516,8 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 
 	if ((!legacy_binding) && (pm_runtime_suspended(qcom->dev))) {
 		qcom->pm_suspended = false;
-		return 0;
+		ret = 0;
+		goto out;
 	}
 
 	ret = dwc3_qcom_resume(qcom, wakeup);
@@ -1409,7 +1532,19 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 			return ret;
 	}
 
-	return 0;
+out:
+	/*
+	 * 唤醒后 device 链路常停在 Polling, 主机不再枚举 -> adb 丢失;
+	 * 2s 后由工作队列模拟拔插重建枚举(见 role_rearm_work)。
+	 */
+	if (!legacy_binding && qcom->current_role == USB_ROLE_DEVICE) {
+		qcom->role_rearm_stage = 0;
+		qcom->role_rearm_attempts = 0;
+		schedule_delayed_work(&qcom->role_rearm_work,
+				      msecs_to_jiffies(2000));
+	}
+
+	return ret;
 }
 
 static void dwc3_qcom_complete(struct device *dev)
