@@ -12,6 +12,7 @@ SRC_URI += " \
     file://0008-pw-pal-plugin-give-the-one-pal-handle-to-the-selected-default-sink.patch \
     file://0009-pw-pal-plugin-follow-the-configured-default-not-the-resolved-one.patch \
     file://0010-pw-pal-plugin-serialise-the-pal-handle-against-the-data-loop.patch \
+    file://60-disable-alsa.conf \
     file://usr/share/pipewire/pipewire.conf.d/pw-pal-plugin.conf \
     file://usr/share/pipewire/pipewire.conf.d/HDMI-Audio-Path.md \
     file://zz-audio-dmaheap-perm.rules \
@@ -36,10 +37,18 @@ do_install:append () {
     install -d ${D}${sysconfdir}/udev/rules.d/
     install -m 0644 ${WORKDIR}/zz-audio-dmaheap-perm.rules \
         ${D}${sysconfdir}/udev/rules.d/zz-audio-dmaheap-perm.rules
+
+    # 放行 USB 声卡（Type-C hub 的耳机口等），板载 ALSA 卡仍由厂商规则禁用。
+    # /etc 下的同名文件优先级高于 /usr/share/wireplumber/wireplumber.conf.d/
+    # 里的厂商版本，wireplumber 会把 USB 声卡枚举成 alsa sink/source。
+    install -d ${D}${sysconfdir}/wireplumber/wireplumber.conf.d
+    install -m 0644 ${WORKDIR}/60-disable-alsa.conf \
+        ${D}${sysconfdir}/wireplumber/wireplumber.conf.d/60-disable-alsa.conf
 }
 
 FILES:${PN} += "/usr/lib/aarch64-linux-gnu/pipewire-0.3/libpipewire-module-pal.so"
 FILES:${PN} += "/usr/share/pipewire/pipewire.conf.d/HDMI-Audio-Path.md"
 FILES:${PN} += "${sysconfdir}/udev/rules.d/zz-audio-dmaheap-perm.rules"
+FILES:${PN} += "${sysconfdir}/wireplumber/wireplumber.conf.d/60-disable-alsa.conf"
 
 INSANE_SKIP:${PN} += "installed-vs-shipped"
