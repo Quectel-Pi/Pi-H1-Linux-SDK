@@ -12,11 +12,19 @@
 #define KEY_POWER 116
 #define HOLD_SECONDS 3
 
+/* CLOCK_MONOTONIC 在 suspend 期间不走时，按键跨休眠不会被累加成“长按” */
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 int main(void) {
     struct libevdev *dev = NULL;
     int fd, epfd;
     struct epoll_event ev, events[1];
-    time_t press_time = 0;
+    long long press_time = 0;
     int key_down = 0;
 
     fd = open(DEVICE_PATH, O_RDONLY | O_NONBLOCK);
@@ -57,20 +65,19 @@ int main(void) {
         while (libevdev_next_event(dev, LIBEVDEV_READ_FLAG_NORMAL, &ev) == 0) {
             if (ev.type == EV_KEY && ev.code == KEY_POWER) {
                 if (ev.value == 1) {  // key down
-                    press_time = time(NULL);
+                    press_time = now_ms();
                     key_down = 1;
                 } else if (ev.value == 0 && key_down) {  // key up
-                    time_t now = time(NULL);
-                    int held = (int)(now - press_time);
+                    long long held = now_ms() - press_time;
                     key_down = 0;
 
-                    if (held >= HOLD_SECONDS) {
-                        printf("Power key held %d seconds. Shutting down...\n", held);
+                    if (held >= HOLD_SECONDS * 1000LL) {
+                        printf("Power key held %lld ms. Shutting down...\n", held);
                         (void)system("sync");
                         (void)system("shutdown -h now");
                         goto cleanup;
                     } else {
-                        printf("Power key held %d seconds. Ignored.\n", held);
+                        printf("Power key held %lld ms. Ignored.\n", held);
                     }
                 }
             }
