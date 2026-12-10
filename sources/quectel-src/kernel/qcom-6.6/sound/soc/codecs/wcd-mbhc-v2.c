@@ -6,6 +6,8 @@
 #include <linux/slab.h>
 #include <linux/device.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
+#include <linux/workqueue.h>
 #include <linux/printk.h>
 #include <linux/delay.h>
 #include <linux/kernel.h>
@@ -66,6 +68,9 @@ struct wcd_mbhc {
 	struct delayed_work plug_poll_dwork;
 	bool plug_poll_prev;
 	int plug_poll_dbnc;
+	/* System suspend in progress; s2idle keeps system_state == SYSTEM_RUNNING */
+	struct notifier_block pm_nb;
+	bool suspended;
 	struct mutex lock;
 	int buttons_pressed;
 	u32 hph_status; /* track headhpone status */
@@ -1509,6 +1514,23 @@ static void wcd_mbhc_plug_poll_report(struct wcd_mbhc *mbhc, bool present)
 	mutex_unlock(&mbhc->lock);
 }
 
+static int wcd_mbhc_pm_notifier(struct notifier_block *nb, unsigned long action,
+				void *data)
+{
+	struct wcd_mbhc *mbhc = container_of(nb, struct wcd_mbhc, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		WRITE_ONCE(mbhc->suspended, true);
+		break;
+	case PM_POST_SUSPEND:
+		WRITE_ONCE(mbhc->suspended, false);
+		break;
+	}
+
+	return NOTIFY_OK;
+}
+
 static void wcd_mbhc_plug_poll_fn(struct work_struct *work)
 {
 	struct wcd_mbhc *mbhc = container_of(work, struct wcd_mbhc,
@@ -1518,31 +1540,13 @@ static void wcd_mbhc_plug_poll_fn(struct work_struct *work)
 	if (!mbhc->mbhc_cb->mbhc_plug_state)
 		return;
 
-	/*
-	 * Once the system has left SYSTEM_RUNNING we must not touch the codec
-	 * any more: on the reboot/halt/poweroff path system_state is set in
-	 * kernel_restart_prepare()/kernel_shutdown_prepare() *before*
-	 * device_shutdown() runs, so this poll can otherwise race with the
-	 * teardown of the codec's SoundWire master.  Two fatal crashes were
-	 * seen on QCS6490 exactly there:
-	 *   - Asynchronous SError Interrupt from qcom_swrm_cpu_reg_read()
-	 *     readl() on an already powered-down SWR MMIO window
-	 *   - Oops in wcd937x_mbhc_plug_state() -> pm_runtime_get_sync()
-	 * The codec has no shutdown() callback, so wcd_mbhc_stop() (which does
-	 * cancel_delayed_work_sync()) never runs on the reboot path and the poll
-	 * has to bail out on its own.
-	 *
-	 * SYSTEM_SUSPEND is the exception: the poll lives on system_wq, which is
-	 * NOT freezable, so it keeps running while the system is in s2idle.  In
-	 * that case skip the bus access but keep the poll alive, otherwise the
-	 * delayed work would be gone for good and plug detection would stay dead
-	 * after resume.  Only a genuine shutdown/halt abandons the timer.
-	 */
-	if (system_state == SYSTEM_SUSPEND)
-		goto requeue;
-
-	if (system_state != SYSTEM_RUNNING)
+	/* Reboot/halt tears the codec down for good; stop the timer. */
+	if (system_state != SYSTEM_RUNNING && system_state != SYSTEM_SUSPEND)
 		return;
+
+	/* s2idle keeps system_state RUNNING, so rely on the PM notifier too. */
+	if (system_state == SYSTEM_SUSPEND || READ_ONCE(mbhc->suspended))
+		goto requeue;
 
 	present = mbhc->mbhc_cb->mbhc_plug_state(mbhc->component);
 	/*
@@ -1568,8 +1572,9 @@ static void wcd_mbhc_plug_poll_fn(struct work_struct *work)
 	wcd_mbhc_plug_poll_report(mbhc, present);
 
 requeue:
-	schedule_delayed_work(&mbhc->plug_poll_dwork,
-			      msecs_to_jiffies(WCD_MBHC_PLUG_POLL_MS));
+	/* Freezable: LPASS/SoundWire is powered off during system suspend. */
+	queue_delayed_work(system_freezable_wq, &mbhc->plug_poll_dwork,
+			   msecs_to_jiffies(WCD_MBHC_PLUG_POLL_MS));
 }
 
 int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *cfg,
@@ -1594,7 +1599,7 @@ int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *cfg,
 	mbhc->plug_poll_prev = false;
 	mbhc->plug_poll_dbnc = 0;
 	if (mbhc->mbhc_cb->mbhc_plug_state)
-		schedule_delayed_work(&mbhc->plug_poll_dwork, 0);
+		queue_delayed_work(system_freezable_wq, &mbhc->plug_poll_dwork, 0);
 
 	return 0;
 }
@@ -1696,6 +1701,11 @@ struct wcd_mbhc *wcd_mbhc_init(struct snd_soc_component *component,
 	INIT_WORK(&mbhc->correct_plug_swch, wcd_correct_swch_plug);
 	INIT_DELAYED_WORK(&mbhc->plug_poll_dwork, wcd_mbhc_plug_poll_fn);
 
+	mbhc->pm_nb.notifier_call = wcd_mbhc_pm_notifier;
+	ret = register_pm_notifier(&mbhc->pm_nb);
+	if (ret)
+		goto err_free_mbhc;
+
 	ret = request_threaded_irq(mbhc->intr_ids->mbhc_sw_intr, NULL,
 					wcd_mbhc_mech_plug_detect_irq,
 					IRQF_ONESHOT | IRQF_TRIGGER_RISING,
@@ -1764,6 +1774,7 @@ err_free_btn_press_intr:
 err_free_sw_intr:
 	free_irq(mbhc->intr_ids->mbhc_sw_intr, mbhc);
 err_free_mbhc:
+	unregister_pm_notifier(&mbhc->pm_nb);
 	kfree(mbhc);
 
 	dev_err(dev, "Failed to request mbhc interrupts %d\n", ret);
@@ -1774,6 +1785,9 @@ EXPORT_SYMBOL(wcd_mbhc_init);
 
 void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
 {
+	cancel_delayed_work_sync(&mbhc->plug_poll_dwork);
+	unregister_pm_notifier(&mbhc->pm_nb);
+
 	free_irq(mbhc->intr_ids->hph_right_ocp, mbhc);
 	free_irq(mbhc->intr_ids->hph_left_ocp, mbhc);
 	free_irq(mbhc->intr_ids->mbhc_hs_rem_intr, mbhc);

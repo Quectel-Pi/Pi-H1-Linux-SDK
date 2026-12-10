@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
+#include <linux/remoteproc.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <sound/jack.h>
@@ -120,6 +121,10 @@ struct wcd937x_priv {
 	atomic_t ana_clk_count;
 	bool has_always_on_supplies;
 	struct gpio_desc *power_gpio;
+#if IS_ENABLED(CONFIG_REMOTEPROC)
+	/* Used to avoid SoundWire access while the ADSP is recovering */
+	struct rproc *adsp_rproc;
+#endif
 };
 
 static const DECLARE_TLV_DB_SCALE(line_gain, 0, 7, 1);
@@ -2077,6 +2082,29 @@ static void wcd937x_mbhc_moisture_polling_ctrl(struct snd_soc_component *compone
 			      WCD937X_MOISTURE_EN_POLLING_MASK, enable);
 }
 
+#if IS_ENABLED(CONFIG_REMOTEPROC)
+static struct rproc *wcd937x_adsp_rproc(struct wcd937x_priv *wcd937x,
+					struct device *dev)
+{
+	struct device_node *np;
+
+	if (wcd937x->adsp_rproc)
+		return wcd937x->adsp_rproc;
+
+	/* The rproc may not exist yet when the codec probes; retry later. */
+	np = of_parse_phandle(dev->of_node, "qcom,adsp-rproc", 0);
+	if (!np)
+		return NULL;
+
+	wcd937x->adsp_rproc = rproc_get_by_phandle(np->phandle);
+	of_node_put(np);
+	if (!wcd937x->adsp_rproc)
+		dev_info_once(dev, "no ADSP rproc, SSR guard disabled\n");
+
+	return wcd937x->adsp_rproc;
+}
+#endif
+
 /*
  * On this board the jack is not wired to the MBHC mechanical and electrical
  * detection inputs, so SW_DET/ELECT_INS_REM never fire.  The moisture
@@ -2090,17 +2118,20 @@ static int wcd937x_mbhc_plug_state(struct snd_soc_component *component)
 	struct device *dev = component->dev;
 	unsigned int val;
 	int ret;
+#if IS_ENABLED(CONFIG_REMOTEPROC)
+	struct rproc *adsp;
+#endif
 
-	/*
-	 * Belt and braces on top of the system_state check in
-	 * wcd_mbhc_plug_poll_fn(): return the "unknown" value (-EACCES, which the
-	 * caller treats as a non-fatal skip) instead of touching the regmap once
-	 * the system is going down.  The regmap sits on the SoundWire TX slave,
-	 * which is shut down before the codec on the reboot path; a read at that
-	 * point raises an SError from qcom_swrm_cpu_reg_read().
-	 */
+	/* Skip the read while shutting down; the SWR slave is already gone. */
 	if (system_state != SYSTEM_RUNNING)
 		return -EACCES;
+
+#if IS_ENABLED(CONFIG_REMOTEPROC)
+	/* During ADSP recovery LPASS clocks are gone; a SoundWire read panics. */
+	adsp = wcd937x_adsp_rproc(wcd937x, dev);
+	if (adsp && READ_ONCE(adsp->state) != RPROC_RUNNING)
+		return -EACCES;
+#endif
 
 	/*
 	 * The codec regmap lives on the SoundWire TX slave.  While the codec is
@@ -2211,6 +2242,10 @@ static int wcd937x_mbhc_init(struct snd_soc_component *component)
 	if (IS_ERR(wcd937x->wcd_mbhc))
 		return PTR_ERR(wcd937x->wcd_mbhc);
 
+#if IS_ENABLED(CONFIG_REMOTEPROC)
+	wcd937x_adsp_rproc(wcd937x, component->dev);
+#endif
+
 	snd_soc_add_component_controls(component, impedance_detect_controls,
 				       ARRAY_SIZE(impedance_detect_controls));
 	snd_soc_add_component_controls(component, hph_type_detect_controls,
@@ -2224,6 +2259,13 @@ static void wcd937x_mbhc_deinit(struct snd_soc_component *component)
 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
 
 	wcd_mbhc_deinit(wcd937x->wcd_mbhc);
+
+#if IS_ENABLED(CONFIG_REMOTEPROC)
+	if (wcd937x->adsp_rproc) {
+		rproc_put(wcd937x->adsp_rproc);
+		wcd937x->adsp_rproc = NULL;
+	}
+#endif
 }
 
 /* END MBHC */
