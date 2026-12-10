@@ -5,7 +5,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/qca1023-wlan:"
 
 SRC_URI = "file://qca1023-wlan_1.0_${SOC_ARCH}.tar.gz"
 # 重新生成预编译包后，把脚本打印的 sha256 更新到这里：
-SRC_URI[sha256sum] = "b5cc6df3af1e146c708bde33ef783d13e6994035f513fe8a3c44b681220992e1"
+SRC_URI[sha256sum] = "f1af078be647ac8635fd9b405d13df0cce1736420b6c9522d60455552e878549"
 
 # 原 recipe 的 S = ${WORKDIR}（源码树），闭源后改为预编译包根目录
 S = "${WORKDIR}/qca1023-wlan"
