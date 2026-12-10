@@ -274,6 +274,7 @@ struct qcom_pcie {
 	struct dentry *debugfs;
 	bool suspended;
 	bool soc_is_rpmh;
+	bool link_up_cached;		/* link state after host bring-up */
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -1653,6 +1654,7 @@ static void qcom_pcie_deferred_host_init(struct work_struct *work)
 		return;
 	}
 	pcie->host_up = true;
+	pcie->link_up_cached = dw_pcie_link_up(pcie->pci);
 
 	name = devm_kasprintf(dev, GFP_KERNEL, "qcom_pcie_global_irq%d",
 			      pci_domain_nr(pp->bridge->bus));
@@ -1842,6 +1844,7 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		goto err_phy_exit;
 	}
 	pcie->host_up = true;
+	pcie->link_up_cached = dw_pcie_link_up(pcie->pci);
 
 	name = devm_kasprintf(dev, GFP_KERNEL, "qcom_pcie_global_irq%d",
 			      pci_domain_nr(pp->bridge->bus));
@@ -1925,6 +1928,7 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 
 	/* Ignore the retval, the devices may come up later. */
 	dw_pcie_wait_for_link(pcie->pci);
+	pcie->link_up_cached = dw_pcie_link_up(pcie->pci);
 
 	qcom_pcie_icc_update(pcie);
 
@@ -1963,10 +1967,19 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (!pcie->host_up)
 		return 0;
 
-	if (!dw_pcie_link_up(pcie->pci))
-		goto suspend;
+	/* 用 host bring-up 时缓存的状态，noirq 阶段不再读 DBI */
+	if (!pcie->link_up_cached)
+		return 0;
 
 	if (pcie->soc_is_rpmh) {
+		/*
+		 * Stop the link before the WAKE vote: once RPMh may power off
+		 * PCIe, the ELBI accesses below can cause an external abort.
+		 */
+		ret = qcom_pcie_stop_link(pcie->pci);
+		if (ret)
+			return ret;
+
 		/*
 		 * The PCIe RC may be covertly accessed by the secure firmware
 		 * on sleep exit. Use the WAKE bucket to let RPMh pull the plug
@@ -1978,6 +1991,9 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		ret = icc_enable(pcie->icc_mem);
 		if (ret) {
 			dev_err(pcie->pci->dev, "failed to icc_enable %d\n", ret);
+
+			/* Link was stopped above, bring it back before bailing out. */
+			qcom_pcie_start_link(pcie->pci);
 
 			/* Revert everything and pray icc calls succeed */
 			return qcom_pcie_resume_noirq(dev);
@@ -1994,11 +2010,6 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		return ret;
 	}
 
-	ret = qcom_pcie_stop_link(pcie->pci);
-	if (ret)
-		return ret;
-
-suspend:
 	/* Set this first so reset_assert() below skips the modem pwkey. */
 	pcie->suspended = true;
 
