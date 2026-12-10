@@ -5338,12 +5338,19 @@ static void fxgmac_legacy_link_speed_setting(struct fxgmac_pdata *pdata)
 	unsigned int i = 0, regval = 0;
 
 	fxgmac_phy_config(pdata);
-	for (i = 0, regval = fxgmac_get_ephy_state(pdata);
-	     (!(regval & MGMT_EPHY_CTRL_STA_EPHY_RELEASE) ||
-	      !(regval & MGMT_EPHY_CTRL_STA_EPHY_LINKUP)) &&
-	     (i < PHY_LINK_TIMEOUT);
-	     regval = fxgmac_get_ephy_state(pdata), i++) {
-		usleep_range_ex(pdata->pAdapter, 2000, 2000);
+	/* Only wait for link-up if there was a link partner before suspend.
+	 * With no cable this loop would spin for PHY_LINK_TIMEOUT * 2ms (~6s)
+	 * inside the system suspend path, leaving a long window in which
+	 * wakeup events from other devices abort the suspend.
+	 */
+	if (pdata->expansion.link_up_at_suspend) {
+		for (i = 0, regval = fxgmac_get_ephy_state(pdata);
+		     (!(regval & MGMT_EPHY_CTRL_STA_EPHY_RELEASE) ||
+		      !(regval & MGMT_EPHY_CTRL_STA_EPHY_LINKUP)) &&
+		     (i < PHY_LINK_TIMEOUT);
+		     regval = fxgmac_get_ephy_state(pdata), i++) {
+			usleep_range_ex(pdata->pAdapter, 2000, 2000);
+		}
 	}
 	fxgmac_read_ephy_reg(pdata, REG_MII_INT_STATUS,
 			     NULL); /* clear  phy interrupt. */

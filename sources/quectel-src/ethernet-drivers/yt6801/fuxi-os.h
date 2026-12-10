@@ -454,6 +454,7 @@ typedef struct fxgmac_pdata_of_platform {
 	struct napi_struct              napi_phy;
 	u32                             mgm_intctrl_val;
 	bool                            phy_link;
+	bool                            link_up_at_suspend;
 	bool                            fxgmac_test_tso_flag;
 	u32                             fxgmac_test_tso_seg_num;
 	u32                             fxgmac_test_last_tso_len;

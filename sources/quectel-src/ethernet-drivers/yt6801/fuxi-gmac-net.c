@@ -1297,6 +1297,12 @@ void fxgmac_net_powerdown(struct fxgmac_pdata *pdata, unsigned int wol)
 	/* Shut off incoming Tx traffic */
 	netif_tx_stop_all_queues(netdev);
 
+	/* Remember whether the link was up before carrier_off() clears it.
+	 * pre_power_down() uses this to skip the useless PHY link-up wait
+	 * (~6s) when suspending without a link partner.
+	 */
+	pdata->expansion.link_up_at_suspend = netif_carrier_ok(netdev);
+
 	/* call carrier off first to avoid false dev_watchdog timeouts */
 	netif_carrier_off(netdev);
 	netif_tx_disable(netdev);
