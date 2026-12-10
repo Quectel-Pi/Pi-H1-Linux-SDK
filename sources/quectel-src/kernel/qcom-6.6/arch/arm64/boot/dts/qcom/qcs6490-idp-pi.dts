@@ -319,6 +319,8 @@
 
 		qcom,rx-device = <&wcd937x_rx>;
 		qcom,tx-device = <&wcd937x_tx>;
+		/* Lets the codec skip SoundWire access while the ADSP recovers. */
+		qcom,adsp-rproc = <&remoteproc_adsp>;
 
 		#sound-dai-cells = <1>;
 		status = "okay";
@@ -1691,7 +1693,6 @@
 	dr_mode = "otg";
 	usb-role-switch;
 	qcom,enable-rt;
-	wakeup-source;
 
 	status = "okay";
 
@@ -1792,7 +1793,6 @@
 
 	//usb-role-switch;
 	qcom,enable-rt;
-	wakeup-source;
 	dr_mode = "host";
 
 	status = "okay";

@@ -109,6 +109,9 @@ struct dwc3_qcom {
 	struct delayed_work	role_rearm_work;
 	int			role_rearm_stage;
 	int			role_rearm_attempts;
+	int			role_rearm_healthy;
+	int			role_rearm_bad;
+	unsigned long		role_rearm_deadline;
 	struct notifier_block	pm_nb;
 };
 
@@ -500,14 +503,15 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	return 0;
 }
 
-/* 唤醒后 device 链路常停在 Polling, 主机不再枚举 -> adb 口消失; 模拟一次拔插
- * (role host->device)制造真实 detach+attach 让主机重新枚举, 每轮最多重插 2 次。 */
+/* 唤醒后主机可能已放弃枚举(链路停在 Polling/Compliance), 模拟一次拔插重建会话。
+ * 只有 U0~U3 且已枚举才算正常, 且要连续确认多次, 避免读到大陈旧状态。
+ */
 static void dwc3_qcom_role_rearm_work(struct work_struct *work)
 {
 	struct dwc3_qcom *qcom = container_of(to_delayed_work(work),
 					      struct dwc3_qcom, role_rearm_work);
 	struct usb_role_switch *sw;
-	int link, ret;
+	int link, state, ret;
 
 	/* 系统休眠中只重新排队, 绝不碰 role switch / DSTS */
 	if (qcom->suspend_in_progress) {
@@ -529,7 +533,7 @@ static void dwc3_qcom_role_rearm_work(struct work_struct *work)
 		dev_info(qcom->dev, "rearm: host->device (#%d)\n",
 			 qcom->role_rearm_attempts);
 		schedule_delayed_work(&qcom->role_rearm_work,
-				      msecs_to_jiffies(12000));
+				      msecs_to_jiffies(8000));
 		goto out;
 	}
 
@@ -540,31 +544,57 @@ static void dwc3_qcom_role_rearm_work(struct work_struct *work)
 		goto out;
 	}
 	link = DWC3_DSTS_USBLNKST(dwc3_readl(qcom->dwc.regs, DWC3_DSTS));
+	state = qcom->dwc.gadget ? qcom->dwc.gadget->state : USB_STATE_NOTATTACHED;
 	pm_runtime_put_autosuspend(qcom->dev);
 
-	if (link == DWC3_LINK_STATE_U0) {
-		dev_dbg(qcom->dev, "rearm: link=U0 ok (stage %d)\n",
-			qcom->role_rearm_stage);
-		goto done;
+	dev_info(qcom->dev, "rearm: link=%d state=%d healthy=%d try=%d\n",
+		 link, state, qcom->role_rearm_healthy,
+		 qcom->role_rearm_attempts);
+
+	/* U3(Suspend)是主机主动挂起的正常态; Polling/Compliance/Inactive
+	 * 说明主机在反复 reset 失败, 此时 gadget state 仍是旧值, 不可信。
+	 */
+	if (link <= DWC3_LINK_STATE_U3 && state >= USB_STATE_DEFAULT) {
+		qcom->role_rearm_bad = 0;
+		if (++qcom->role_rearm_healthy >= 2)
+			goto done;
+		schedule_delayed_work(&qcom->role_rearm_work,
+				      msecs_to_jiffies(5000));
+		goto out;
 	}
+	qcom->role_rearm_healthy = 0;
+
+	/* 主机重新枚举时链路会短暂停在 Polling, 连续两次异常才认定故障 */
+	if (qcom->role_rearm_bad++ == 0) {
+		dev_info(qcom->dev, "rearm: link=%d state=%d not settled, recheck\n",
+			 link, state);
+		schedule_delayed_work(&qcom->role_rearm_work,
+				      msecs_to_jiffies(5000));
+		goto out;
+	}
+
 	if (qcom->current_role != USB_ROLE_DEVICE ||
-	    qcom->role_rearm_attempts >= 2) {
-		dev_warn(qcom->dev, "rearm: give up, link=%d role=%d\n",
-			 link, qcom->current_role);
+	    qcom->role_rearm_attempts >= 3 ||
+	    time_after(jiffies, qcom->role_rearm_deadline)) {
+		dev_warn(qcom->dev, "rearm: give up, link=%d state=%d role=%d\n",
+			 link, state, qcom->current_role);
 		goto done;
 	}
 
 	qcom->role_rearm_attempts++;
-	dev_dbg(qcom->dev, "rearm: link=%d -> replug #%d\n", link,
-		qcom->role_rearm_attempts);
+	dev_info(qcom->dev, "rearm: link=%d -> replug #%d\n", link,
+		 qcom->role_rearm_attempts);
 	usb_role_switch_set_role(sw, USB_ROLE_HOST);
 	qcom->role_rearm_stage = 1;
+	qcom->role_rearm_bad = 0;
 	schedule_delayed_work(&qcom->role_rearm_work, msecs_to_jiffies(3000));
 	goto out;
 
 done:
 	qcom->role_rearm_stage = 0;
 	qcom->role_rearm_attempts = 0;
+	qcom->role_rearm_healthy = 0;
+	qcom->role_rearm_bad = 0;
 out:
 	usb_role_switch_put(sw);
 }
@@ -614,7 +644,9 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (!qcom->is_suspended)
 		return 0;
 
-	pm_stay_awake(qcom->dev);
+	/* 带超时唤醒事件代替常驻 stay_awake：常驻会让 wakeup source 永不释放，
+	 * 用户态写 /sys/power/wakeup_count 一直 -EAGAIN，后续休眠无法开始。 */
+	pm_wakeup_event(qcom->dev, 2000);
 
 	if (!legacy_binding) {
 		ret = reset_control_deassert(qcom->dwc.reset);
@@ -1534,14 +1566,22 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
 
 out:
 	/*
-	 * 唤醒后 device 链路常停在 Polling, 主机不再枚举 -> adb 丢失;
-	 * 2s 后由工作队列模拟拔插重建枚举(见 role_rearm_work)。
+	 * 唤醒后 device 链路可能已被主机放弃; 由工作队列持续确认并在异常时
+	 * 模拟拔插重建枚举(见 role_rearm_work)。
 	 */
 	if (!legacy_binding && qcom->current_role == USB_ROLE_DEVICE) {
 		qcom->role_rearm_stage = 0;
 		qcom->role_rearm_attempts = 0;
+		qcom->role_rearm_healthy = 0;
+		qcom->role_rearm_bad = 0;
+		qcom->role_rearm_deadline = jiffies + msecs_to_jiffies(90000);
+		dev_info(qcom->dev, "rearm: scheduled after resume\n");
+		/* 别太早动手: 主机还在 reset 时切角色会把链路写坏 */
 		schedule_delayed_work(&qcom->role_rearm_work,
-				      msecs_to_jiffies(2000));
+				      msecs_to_jiffies(12000));
+	} else {
+		dev_info(qcom->dev, "rearm: skipped, role=%s\n",
+			 dwc3_qcom_role_str(qcom->current_role));
 	}
 
 	return ret;
@@ -1574,7 +1614,7 @@ static int __maybe_unused dwc3_qcom_runtime_suspend(struct device *dev)
 			return ret;
 	}
 
-	return dwc3_qcom_suspend(qcom, true);
+	return dwc3_qcom_suspend(qcom, device_may_wakeup(dev));
 }
 
 static int __maybe_unused dwc3_qcom_runtime_resume(struct device *dev)
@@ -1586,7 +1626,7 @@ static int __maybe_unused dwc3_qcom_runtime_resume(struct device *dev)
 	legacy_binding = dwc3_qcom_has_separate_dwc3_of_node(dev);
 	qcom = get_dwc3_qcom(dev);
 
-	ret = dwc3_qcom_resume(qcom, true);
+	ret = dwc3_qcom_resume(qcom, device_may_wakeup(dev));
 	if (ret)
 		return ret;
 
