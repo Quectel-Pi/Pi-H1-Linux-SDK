@@ -1,0 +1,1 @@
+SUBSYSTEM=="input", KERNEL=="event[0-9]*", ATTRS{name}=="qcm6490-idp-snd-card Headset Jack|qcm6490-idp-snd-card HDMI/DP0 Jack|qcm6490-idp-snd-card HDMI/DP1 Jack", TAG+="uaccess"

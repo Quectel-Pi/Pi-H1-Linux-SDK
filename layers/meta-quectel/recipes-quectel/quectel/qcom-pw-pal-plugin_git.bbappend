@@ -16,6 +16,7 @@ SRC_URI += " \
     file://usr/share/pipewire/pipewire.conf.d/pw-pal-plugin.conf \
     file://usr/share/pipewire/pipewire.conf.d/HDMI-Audio-Path.md \
     file://zz-audio-dmaheap-perm.rules \
+    file://69-quectel-audio-jack-uaccess.rules \
 "
 
 do_install:append () {
@@ -37,6 +38,8 @@ do_install:append () {
     install -d ${D}${sysconfdir}/udev/rules.d/
     install -m 0644 ${WORKDIR}/zz-audio-dmaheap-perm.rules \
         ${D}${sysconfdir}/udev/rules.d/zz-audio-dmaheap-perm.rules
+    install -m 0644 ${WORKDIR}/69-quectel-audio-jack-uaccess.rules \
+        ${D}${sysconfdir}/udev/rules.d/69-quectel-audio-jack-uaccess.rules
 
     # 放行 USB 声卡（Type-C hub 的耳机口等），板载 ALSA 卡仍由厂商规则禁用。
     # /etc 下的同名文件优先级高于 /usr/share/wireplumber/wireplumber.conf.d/
@@ -49,6 +52,7 @@ do_install:append () {
 FILES:${PN} += "/usr/lib/aarch64-linux-gnu/pipewire-0.3/libpipewire-module-pal.so"
 FILES:${PN} += "/usr/share/pipewire/pipewire.conf.d/HDMI-Audio-Path.md"
 FILES:${PN} += "${sysconfdir}/udev/rules.d/zz-audio-dmaheap-perm.rules"
+FILES:${PN} += "${sysconfdir}/udev/rules.d/69-quectel-audio-jack-uaccess.rules"
 FILES:${PN} += "${sysconfdir}/wireplumber/wireplumber.conf.d/60-disable-alsa.conf"
 
 INSANE_SKIP:${PN} += "installed-vs-shipped"
