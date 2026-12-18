@@ -260,7 +260,11 @@ def wait_jack_event():
     """
     fds = []
     try:
-        for entry in sorted(os.listdir(DEV_INPUT_DIR)):
+        try:
+            entries = sorted(os.listdir(DEV_INPUT_DIR))
+        except OSError:
+            entries = []
+        for entry in entries:
             if not entry.startswith("event"):
                 continue
             try:
@@ -281,7 +285,9 @@ def wait_jack_event():
             try:
                 select.select(fds, [], [], POLL_INTERVAL)
             except OSError:
-                pass            # fd 在等的时候被移除, 下一轮重扫
+                time.sleep(POLL_INTERVAL)  # select 立即失败也要等一轮, 避免空转
+        else:
+            time.sleep(POLL_INTERVAL)      # 无匹配 fd 时 select 不阻塞, 这里等满超时
     finally:
         for fd in fds:
             try:
