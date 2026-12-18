@@ -1,0 +1,11 @@
+# Shared controlled reclaim for SMARC/M2 Debian GNOME after suspend/resume.
+# Standard sleep hooks queue reclaim after thaw; direct-suspend is synchronous.
+# Controlled desktop restart workaround, not a proven leak fix.
+# 1 = restart an active GDM; 0 = preserve the desktop.
+# Explicit auto is compatible with 0 (preserve), not the default.
+RECLAIM_GDM=1
+# After GDM restart, recycle only snapshotted audio processes that survived.
+RECLAIM_AUDIO=1
+# Workaround for bluetoothd heap growth; disconnects Bluetooth links on resume.
+# Does not reset/power-cycle the module or enable an inactive Bluetooth service.
+RECLAIM_BLUETOOTH=1

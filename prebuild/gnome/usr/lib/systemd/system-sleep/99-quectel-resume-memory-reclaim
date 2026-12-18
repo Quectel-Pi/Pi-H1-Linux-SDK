@@ -1,0 +1,106 @@
+#!/bin/sh
+# systemd-sleep hook for the standard suspend path.
+
+select_sleep_unit()
+{
+    # Never accept a caller-supplied unit name or dependency string.
+    case "$1" in
+        suspend) sleep_unit=systemd-suspend.service ;;
+        hibernate) sleep_unit=systemd-hibernate.service ;;
+        hybrid-sleep) sleep_unit=systemd-hybrid-sleep.service ;;
+        suspend-then-hibernate) sleep_unit=systemd-suspend-then-hibernate.service ;;
+        *) logger -t quectel-resume-memory-reclaim "ERROR: unknown sleep action; reclaim refused"; return 1 ;;
+    esac
+    reclaim_unit="quectel-resume-reclaim-${1}.service"
+}
+
+read_unit_state()
+{
+    unit_state=$(timeout -k 1 4 systemctl show \
+        --property=LoadState,Transient,Type,ActiveState,SubState,Job,Result "$1") || return 1
+    load_state= transient= unit_type= active_state= sub_state= job= result=
+    while IFS='=' read -r key value; do
+        case "$key" in
+            LoadState) load_state=$value ;;
+            Transient) transient=$value ;;
+            Type) unit_type=$value ;;
+            ActiveState) active_state=$value ;;
+            SubState) sub_state=$value ;;
+            Job) job=$value ;;
+            Result) result=$value ;;
+        esac
+    done <<EOF
+$unit_state
+EOF
+    [ "$load_state" = loaded ]
+}
+
+reclaim_pending()
+{
+    read_unit_state "$reclaim_unit" || return 1
+    [ "$transient:$unit_type" = yes:oneshot ] || return 1
+    case "$active_state:$sub_state" in
+        activating:start|active:running) return 0 ;;
+        inactive:dead)
+            # A queued start may still be inactive while After= holds it.
+            case "$job" in ''|0|*[!0-9]*) return 1 ;; *) return 0 ;; esac ;;
+    esac
+    return 1
+}
+
+checkpoint()
+{
+    # Synchronous to associate a sample with THIS transition. A bounded,
+    # local-only snapshot cannot hold the sleep hook indefinitely.
+    [ -f /run/quectel-memwatch-session ] || return 0
+    timeout -k 1 4 /bin/sh /usr/local/sbin/quectel-memwatch-checkpoint.sh "$1" || \
+        logger -t quectel-resume-memory-reclaim "WARNING: $1 memory checkpoint failed or timed out"
+    return 0
+}
+
+case "$1" in
+    pre)
+        checkpoint pre
+        ;;
+    post)
+        # user.slice stays frozen until systemd-sleep and ALL its hooks exit.
+        # Never wait for a user service here. --no-block only submits the job;
+        # After= only orders, it does NOT prove sleep succeeded. Check Result
+        # in the worker. No Requires=/Wants= that could start another sleep.
+        select_sleep_unit "${2:-}" || exit 1
+        # Fixed per-action name merges overlapping post hooks (including a
+        # composite sleep's multiple posts), not arbitrary future cycles.
+        reclaim_pending && exit 0
+        if ! timeout -k 1 4 systemd-run --no-block --collect \
+            --unit="$reclaim_unit" \
+            --property=Type=oneshot \
+            --property="After=$sleep_unit" \
+            -- /bin/sh /usr/lib/systemd/system-sleep/99-quectel-resume-memory-reclaim after-sleep "$2"; then
+            # Another hook may have won the name race, or the client timed out
+            # after submission. Only an observed pending oneshot counts.
+            reclaim_pending && exit 0
+            logger -t quectel-resume-memory-reclaim "ERROR: post-sleep reclaim submission failed; no synchronous fallback"
+            exit 1
+        fi
+        ;;
+    after-sleep)
+        select_sleep_unit "${2:-}" || exit 1
+        # Fail closed on failed/missing/busy units and query errors/timeouts.
+        # Result is mutable unit state, NOT a per-cycle success certificate:
+        # a fast next cycle can replace it before this query, or start after
+        # the check. Fixed names can coalesce that next cycle as well. Strong
+        # exactly-once/cycle identity needs a separate lifecycle protocol.
+        # systemd 257 prints an empty Job for no pending job.
+        if ! read_unit_state "$sleep_unit" || \
+            [ "$result:$active_state:$sub_state:${job:-0}" != success:inactive:dead:0 ]; then
+            logger -t quectel-resume-memory-reclaim "ERROR: sleep success not confirmed; reclaim skipped"
+            exit 1
+        fi
+        /usr/local/sbin/quectel-resume-memory-reclaim.sh post
+        reclaim_rc=$?
+        checkpoint post
+        exit "$reclaim_rc"
+        ;;
+esac
+
+exit 0
